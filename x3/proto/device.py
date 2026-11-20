@@ -2616,6 +2616,25 @@ class DeviceClient:
         password into it in cleartext -- a durable copy of the very thing the
         form masks on screen.
         """
+        names, secret = self._log_schema(msg, path)
+        out: list[tuple[str, Any]] = []
+        try:
+            for code, _tag, value in msg:
+                if code in secret or self._looks_secret(names.get(code)):
+                    value = "<hidden>"
+                elif isinstance(value, (bytes, bytearray)) and len(value) > 64:
+                    value = f"<{len(value)} bytes>"
+                else:
+                    value = self._mask_nested(value, path, secret)
+                out.append((names.get(code) or f"{code:#x}", value))
+        except Exception:
+            pass
+        return out
+
+    def _log_schema(
+        self, msg: m.Message, path: tuple[int, ...] | None
+    ) -> tuple[dict[int, str], set[int]]:
+        """Field names and secret codes for a message at ``path`` (see _log_fields)."""
         names: dict[int, str] = {}
         secret: set[int] = set()
 
@@ -2676,16 +2695,44 @@ class DeviceClient:
                 except Exception:
                     pass
             names = {c: n for c, n in names.items() if n}
-        out: list[tuple[str, Any]] = []
-        try:
-            for code, _tag, value in msg:
-                if code in secret or self._looks_secret(names.get(code)):
-                    value = "<hidden>"
-                elif isinstance(value, (bytes, bytearray)) and len(value) > 64:
-                    value = f"<{len(value)} bytes>"
-                out.append((names.get(code) or f"{code:#x}", value))
-        except Exception:
-            pass
+        return names, secret
+
+    def _mask_nested(self, value: Any, path, secret: set[int]) -> Any:
+        """Mask secrets inside a nested message, or a list of them.
+
+        A list read sends its rows as nested messages under 0xFE0002, and a
+        WiFi row nests its inherited values (0xFE0024) -- passphrase included.
+        Each row is an object at ``path`` with a type of its own, so it gets
+        the same treatment as a top-level one; what a row nests inside itself
+        is masked with the row's secret codes, and the parent's as well.
+        """
+        if isinstance(value, m.Message):
+            fields = self._log_fields(value, path)
+            masked = {c for (c, _t, _v), (_n, v) in zip(value, fields)
+                      if v == "<hidden>"}
+            masked |= self._log_schema(value, path)[1]
+            out = m.Message()
+            for (code, tag, v), (_n, logged) in zip(value, fields):
+                if code in masked or code in secret:
+                    out._entries.append((code, m.T_STRING, b"<hidden>"))
+                elif isinstance(v, m.Message):
+                    out._entries.append((code, tag, self._mask_inner(v, secret | masked)))
+                else:
+                    out._entries.append((code, tag, v))
+            return out
+        if isinstance(value, list) and any(isinstance(v, m.Message) for v in value):
+            return [self._mask_nested(v, path, secret) for v in value]
+        return value
+
+    def _mask_inner(self, msg: "m.Message", secret: set[int]) -> "m.Message":
+        out = m.Message()
+        for code, tag, v in msg:
+            if code in secret:
+                out._entries.append((code, m.T_STRING, b"<hidden>"))
+            elif isinstance(v, m.Message):
+                out._entries.append((code, tag, self._mask_inner(v, secret)))
+            else:
+                out._entries.append((code, tag, v))
         return out
 
     def getall(

@@ -644,6 +644,33 @@ if os.path.isdir("7.21.1-151146055"):
     check("...and leaves the fields that are not secrets anywhere alone",
           sent.get("MTU"), 1400)
 
+    # A list read sends its rows nested under 0xFE0002, and a WiFi row nests
+    # what it inherits under 0xFE0024 -- the profile's passphrase included,
+    # even when the row sets none of its own. Only top-level codes used to be
+    # masked, so every list read wrote each WiFi passphrase to disk.
+    WIFI = 68
+    inherited = m.Message()
+    inherited.add_string(0x2004, "from-the-profile")
+    inherited.add_string(0x1004, "office")
+    wifi_row = m.Message()
+    wifi_row.add_u32(0x010001, WIFI)
+    wifi_row.add_string(0x010006, "wifi1")
+    wifi_row.add_string(0x2004, "own-passphrase")
+    wifi_row.add_message(0xFE0024, inherited)
+    bare_row = m.Message()
+    bare_row.add_u32(0x010001, WIFI)
+    bare_row.add_string(0x010006, "wifi2")
+    bare_row.add_message(0xFE0024, inherited)
+    page = m.Message()
+    page._entries.append((0xFE0002, m.T_MESSAGE_ARRAY, [wifi_row, bare_row]))
+    text = repr(dict(c._log_fields(page, IFACE)))  # noqa: SLF001
+    ok("a list read masks the passphrase on each row",
+       "own-passphrase" not in text)
+    ok("...and the one a row only inherits",
+       "from-the-profile" not in text)
+    ok("...while the SSID and the names still read",
+       "office" in text and "wifi2" in text)
+
 print()
 if failures:
     print(f"FAIL ({len(failures)})")
