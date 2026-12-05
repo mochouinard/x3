@@ -36,9 +36,11 @@ INSTRUCTIONS = (
     "saved x3 address book. Start with list_devices; name a device by what it "
     "lists. list_menus shows what a device offers; read_menu reads one. "
     "ping, ping_watch, traceroute, read_log, interface_traffic, "
-    "ethernet_monitor, torch and system_health run from the router "
-    "itself; console_print prints what Winbox has no menu for, such as BGP "
-    "advertisements, or one prefix out of a large routing table. "
+    "ethernet_monitor, torch, sniff and system_health run from the router "
+    "itself (sniff captures frames and decodes VLAN tags, LLDP/CDP/STP, ARP "
+    "and DHCP: what is on a cable); console_print prints what Winbox has no "
+    "menu for, such as BGP advertisements, or one prefix out of a large "
+    "routing table. "
     "on_devices runs one tool on several devices; snapshot_config and "
     "diff_config compare configs over time or between routers. "
     "Everything is read-only: this server cannot change a router by itself. "
@@ -741,6 +743,67 @@ class ToolBox:
                 "annotations": ro,
             }, self.torch),
             ({
+                "name": "sniff",
+                "description": "Capture frames on one interface with the router's packet "
+                               "sniffer (/tool sniffer quick: nothing saved on the router, "
+                               "its sniffer settings untouched) and decode them here. Says "
+                               "which VLAN tags arrive and from whom; who announces "
+                               "itself (LLDP, CDP, MNDP, STP/RSTP/PVST+, LACP, VRRP, "
+                               "DHCP servers, IPv6 RAs); who is looking for something "
+                               "(ARP who-has, DHCP DISCOVER, IPv6 RS, PPPoE PADI); the "
+                               "busiest sources; and the last frames. Use it for 'what "
+                               "is on this cable', unknown VLANs, rogue DHCP, loops, a "
+                               "new switch. The router keeps only its sniffer buffer "
+                               "(100KiB by default), so on a busy port pick "
+                               "only='broadcast' or filters; the result says when "
+                               "frames scrolled away. This session's own Winbox "
+                               "traffic is left out unless 'port' is given. Needs the "
+                               "'sniff' policy and costs the router CPU while it runs.",
+                "inputSchema": {"type": "object", "properties": {
+                    "device": device,
+                    "interface": {"type": "string", "description": "Interface name (a port, "
+                                  "a bridge or a VLAN interface)."},
+                    "seconds": {"type": "integer", "minimum": 1, "maximum": 120,
+                                "description": "How long to capture. Default 15."},
+                    "direction": {"type": "string", "enum": ["any", "rx", "tx"],
+                                  "description": "rx = only what arrives on the interface: "
+                                                 "what the cable really carries. On a "
+                                                 "VLAN-filtering bridge port, tx frames can "
+                                                 "show the bridge's own tag (vlan 1) even "
+                                                 "when they leave untagged. Default any."},
+                    "only": {"type": "string", "enum": ["all", "broadcast"],
+                             "description": "broadcast = only frames to broadcast or "
+                                            "multicast MACs: discovery, ARP requests, "
+                                            "DHCP, STP. Default all."},
+                    "vlan": {"type": "integer", "minimum": 1, "maximum": 4094,
+                             "description": "Only frames tagged with this VLAN."},
+                    "mac_address": {"type": "string", "description": "Only frames to or "
+                                    "from this MAC; '!AA:BB:..' = not to or from it."},
+                    "ip_address": {"type": "string", "description": "Only frames to or from "
+                                   "this address or prefix; '!' in front negates."},
+                    "port": {"type": "integer", "minimum": 1, "maximum": 65535,
+                             "description": "Only TCP/UDP with this port."},
+                    "ip_protocol": {"type": "string", "enum": list(diag.IP_PROTOCOLS)},
+                    "mac_protocol": {"type": "string", "enum": list(diag.MAC_PROTOCOLS)},
+                    "exclude_src_macs": {"type": "array", "items": {"type": "string"},
+                                         "description": "Leave out frames sent by these "
+                                         "MACs (known servers, the router itself). The "
+                                         "first is also filtered on the router, to save "
+                                         "its buffer."},
+                    "exclude_src_networks": {"type": "array", "items": {"type": "string"},
+                                             "description": "Leave out frames whose source "
+                                             "IP (an ARP sender's too) is in these "
+                                             "prefixes: the known local networks."},
+                    "packets": {"type": "integer", "minimum": 0, "maximum": 500,
+                                "description": "How many of the last frames to list one "
+                                               "per line after the summary. Default 30."},
+                    "save_pcap": {"type": "boolean", "description": "Also write the kept "
+                                  "frames to a .pcap on this machine (for Wireshark); the "
+                                  "path is in the result."},
+                }, "required": ["device", "interface"]},
+                "annotations": ro,
+            }, self.sniff),
+            ({
                 "name": "system_health",
                 "description": "Board sensors (/system health print): "
                                "temperatures, voltages, fans and power "
@@ -1158,6 +1221,102 @@ class ToolBox:
             return f"{head}\nNo traffic seen in {seconds}s."
         return "\n".join([head, *rows])
 
+    def sniff(self, args: dict[str, Any]) -> str:
+        import ipaddress
+        from collections import Counter
+
+        from . import frames as fr
+
+        device = _device(args)
+        seconds = diag.number(args.get("seconds"), "seconds", 1, 120, 15)
+        packets = diag.number(args.get("packets"), "packets", 0, 500, 30)
+        direction = str(args.get("direction") or "any")
+        if direction not in ("any", "rx", "tx"):
+            raise ToolError("direction must be any, rx or tx.")
+        only = str(args.get("only") or "all")
+        if only not in ("all", "broadcast"):
+            raise ToolError("only must be all or broadcast.")
+        vlan = diag.number(args.get("vlan"), "vlan", 1, 4094, 0) or None
+        port = diag.number(args.get("port"), "port", 1, 65535, 0) or None
+        ip_protocol = args.get("ip_protocol") or None
+        if ip_protocol is not None and ip_protocol not in diag.IP_PROTOCOLS:
+            raise ToolError(f"ip_protocol must be one of {', '.join(diag.IP_PROTOCOLS)}.")
+        mac_protocol = args.get("mac_protocol") or None
+        if mac_protocol is not None and mac_protocol not in diag.MAC_PROTOCOLS:
+            raise ToolError(f"mac_protocol must be one of {', '.join(diag.MAC_PROTOCOLS)}.")
+        excluded = [diag.mac_address(m, "exclude_src_macs entry")
+                    for m in _as_list(args.get("exclude_src_macs"))]
+        try:
+            nets = [ipaddress.ip_network(str(n).strip(), strict=False)
+                    for n in _as_list(args.get("exclude_src_networks"))]
+        except ValueError as e:
+            raise ToolError(f"exclude_src_networks: {e}") from None
+        mac_arg, ip_arg = args.get("mac_address"), args.get("ip_address")
+        want_pcap = bool(args.get("save_pcap"))
+
+        def run(client: DeviceClient) -> tuple[str, str, Any, float]:
+            iface = diag.interface(args.get("interface"), _iface_names(client))
+            status = client.run_console(diag.SNIFFER_STATUS, timeout=20)
+            words = status.text.split()
+            if status.console_error or len(words) < 2:
+                raise ToolError("Could not read the sniffer's state: "
+                                f"{status.console_error or status.text.strip()!r}")
+            if words[-2] == "true":
+                raise ToolError("Someone is already running the packet sniffer on this "
+                                "router (/tool sniffer running=yes). A capture now would "
+                                "take its buffer over, so none was started.")
+            port_filter = str(port) if port else f"!{words[-1]}"
+            command = diag.sniffer_quick(
+                iface, seconds=seconds, direction=direction, only_group=only == "broadcast",
+                vlan=vlan, mac=str(mac_arg) if mac_arg else None,
+                ip=str(ip_arg) if ip_arg else None, port=port_filter,
+                ip_protocol=ip_protocol, mac_protocol=mac_protocol,
+                not_src_mac=excluded[0] if excluded else None,
+            )
+            started = time.time()
+            quick = client.run_console(command, timeout=seconds + 30)
+            if quick.console_error:
+                raise ToolError(f"The router refused {command!r}: {quick.console_error}")
+            got = client.run_console(diag.SNIFFER_PACKETS, timeout=120)
+            return command, words[-1], got, started
+
+        command, winbox_port, got, started = self.source.run(device, run)
+        frames = [fr.decode(f) for f in fr.parse_packets(got.text)]
+        head = [f"# {command}"]
+        if not port:
+            head.append(f"# (port {winbox_port}, Winbox, left out so this session's own "
+                        "traffic does not fill the capture)")
+        if not got.complete:
+            head.append("# (reading the frames back stopped early: the list may be partial)")
+        if frames and frames[0].num > 1:
+            head.append(f"# The router's sniffer buffer kept only the last {len(frames)} of "
+                        f"{frames[-1].num} frames: the first {frames[0].num - 1} scrolled "
+                        "away. Narrow it (only='broadcast', direction='rx', a filter) to "
+                        "see the whole window.")
+        if not frames:
+            return "\n".join(head + [f"No frames captured in {seconds}s."])
+        kept = fr.keep(frames, exclude_src_macs=set(excluded), exclude_src_nets=nets)
+        dropped = len(frames) - len(kept)
+        span = f"{frames[-1].time - frames[0].time:.1f}s" if len(frames) > 1 else "an instant"
+        head.append(f"{len(frames)} frames over {span}"
+                    + (f"; {dropped} from excluded sources left out, {len(kept)} kept."
+                       if dropped else "."))
+        if dropped:
+            # Said even when nothing is kept: "only the known servers spoke"
+            # is an answer too.
+            kept_ids = {id(f) for f in kept}
+            gone = Counter(f.src for f in frames if id(f) not in kept_ids)
+            head.append("Left out: " + ", ".join(f"{m} x{n}" for m, n in gone.most_common(8))
+                        + (f" (+{len(gone) - 8} more)" if len(gone) > 8 else ""))
+        body = fr.summarize(kept, packets=packets)
+        if want_pcap and kept:
+            path = (settings_data_dir() / "captures" / _slug(device)
+                    / f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(started))}-"
+                      f"{_slug(str(args.get('interface')))}.pcap")
+            fr.write_pcap(path, kept, started)
+            body.append(f"pcap: {path} ({len(kept)} frames)")
+        return "\n".join(head + body)
+
     def system_health(self, args: dict[str, Any]) -> str:
         return self._console(_device(args), diag.HEALTH_COMMAND, timeout=20)
 
@@ -1383,6 +1542,22 @@ def _export_root() -> Path:
 def _slug(text: str) -> str:
     from ..ui import autoexport
     return autoexport._slug(text)
+
+
+def settings_data_dir() -> Path:
+    from .. import paths
+    return paths.data_dir()
+
+
+def _as_list(value: Any) -> list[Any]:
+    """A list argument; a lone string is taken as a list of one."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    raise ToolError(f"Expected a list, not {value!r}.")
 
 
 def _line_filter(args: dict[str, Any]) -> Callable[[str], bool] | None:

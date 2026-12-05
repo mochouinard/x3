@@ -303,6 +303,75 @@ def torch(quoted_iface: str, *, seconds: int, src: str | None = None,
     return " ".join(parts)
 
 
+# --- sniff ------------------------------------------------------------------------
+
+#: Asks, in one line, whether someone holds the packet sniffer and which port
+#: Winbox listens on (the capture leaves our own session's traffic out).
+SNIFFER_STATUS = ':put ([/tool sniffer get running] . " " . [/ip service get winbox port])'
+
+#: Every frame ``/tool sniffer quick`` left in the sniffer's buffer, as hex.
+SNIFFER_PACKETS = "/tool sniffer packet print terse without-paging"
+
+_MAC_RE = re.compile(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}")
+
+#: Router spelling for each ethertype a caller may pick.
+MAC_PROTOCOLS = {
+    "arp": "arp", "ip": "ip", "ipv6": "ipv6", "vlan": "vlan",
+    "lldp": "0x88cc", "pppoe-discovery": "0x8863", "pppoe": "0x8864",
+    "slow-protocols": "0x8809", "eapol": "0x888e",
+}
+IP_PROTOCOLS = ("tcp", "udp", "icmp", "icmpv6", "igmp", "vrrp", "ospf", "gre",
+                "esp", "ah", "pim", "ipip")
+#: Destination MAC with the group bit set: broadcasts and multicasts. That is
+#: where devices announce themselves and ask for gateways, and it keeps a busy
+#: port's unicast flood out of the router's small buffer.
+GROUP_MAC = "01:00:00:00:00:00/01:00:00:00:00:00"
+
+
+def mac_address(value: object, what: str = "MAC address") -> str:
+    text = str(value or "").strip().upper().replace("-", ":")
+    if not _MAC_RE.fullmatch(text):
+        raise ToolError(f"{what} must look like AA:BB:CC:DD:EE:FF, not {value!r}.")
+    return text
+
+
+def _negatable(value: object, check) -> str:
+    text = str(value or "").strip()
+    neg = text.startswith("!")
+    return ("!" if neg else "") + check(text[1:] if neg else text)
+
+
+def sniffer_quick(quoted_iface: str, *, seconds: int, direction: str = "any",
+                  only_group: bool = False, vlan: int | None = None,
+                  mac: str | None = None, ip: str | None = None, port: str | None = None,
+                  ip_protocol: str | None = None, mac_protocol: str | None = None,
+                  not_src_mac: str | None = None) -> str:
+    """``/tool sniffer quick``: captures into the sniffer's buffer without
+    touching its saved settings (checked on 7.23.3: ``/tool sniffer print``
+    and the export are the same before and after). Filters of different
+    kinds must all hold; ``!`` negates one value."""
+    parts = ["/tool sniffer quick", f"interface={quoted_iface}", f"duration={seconds}s"]
+    if direction != "any":
+        parts.append(f"direction={direction}")
+    if only_group:
+        parts.append(f"dst-mac-address={GROUP_MAC}")
+    if vlan is not None:
+        parts.append(f"vlan={vlan}")
+    if mac:
+        parts.append(f"mac-address={_negatable(mac, mac_address)}")
+    if not_src_mac:
+        parts.append(f"src-mac-address=!{mac_address(not_src_mac)}")
+    if ip:
+        parts.append(f"ip-address={_negatable(ip, _network)}")
+    if port:
+        parts.append(f"port={port}")
+    if ip_protocol:
+        parts.append(f"ip-protocol={ip_protocol}")
+    if mac_protocol:
+        parts.append(f"mac-protocol={MAC_PROTOCOLS[mac_protocol]}")
+    return " ".join(parts)
+
+
 def last_screen(lines: list[str], marker: str = "Columns:") -> list[str]:
     """What a redrawing tool showed last: torch prints a fresh table every
     second, and only the final one is the answer."""
