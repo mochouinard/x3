@@ -52,6 +52,14 @@ check("a full mask is /32", mask_prefix_len(0xFFFFFFFF), 32)
 check("an empty mask is /0", mask_prefix_len(0), 0)
 check("a non-contiguous mask is not a prefix", mask_prefix_len(0x0000FF7F), None)
 check("nonsense is not a prefix", mask_prefix_len("x"), None)
+# Every length, not only the whole bytes: a /29 address showed without its
+# prefix because the low-byte-first form was compared bit-reversed.
+MASKS = [(0xFFFFFFFF << (32 - n)) & 0xFFFFFFFF for n in range(33)]
+check("every prefix reads back as the router sends it, low byte first",
+      [mask_prefix_len(int.from_bytes(v.to_bytes(4, "big"), "little")) for v in MASKS],
+      list(range(33)))
+check("and high byte first", [mask_prefix_len(v) for v in MASKS], list(range(33)))
+check("a bit-reversed mask is not a prefix", mask_prefix_len(0x1FFFFFFF), None)
 
 # --- the field as the device sends it ------------------------------------
 

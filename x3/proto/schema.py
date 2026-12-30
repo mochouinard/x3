@@ -1096,9 +1096,11 @@ def format_flag_letters(
 def mask_prefix_len(mask: Any) -> int | None:
     """Prefix length for a contiguous netmask, whatever byte order it is in.
 
-    Counting set bits sidesteps the ordering question: The router sends 255.255.0.0
-    as 0x0000FFFF, and a contiguous mask has the same number of ones either
-    way round. A non-contiguous value is not a prefix and returns None.
+    The router sends the mask low byte first: 255.255.0.0 is 0x0000FFFF and
+    255.255.255.248 is 0xF8FFFFFF. The number of set bits is the same either
+    way round, so it names the only prefix the value can be; the value is then
+    held against that prefix's mask in both byte orders. Anything else is not
+    contiguous, so not a prefix, and returns None.
     """
     try:
         iv = int(mask)
@@ -1107,12 +1109,11 @@ def mask_prefix_len(mask: Any) -> int | None:
     if iv < 0 or iv > 0xFFFFFFFF:
         return None
     bits = bin(iv).count("1")
-    # Contiguous in one order or the other; anything else is not a prefix.
-    contiguous = {
-        (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF if bits else 0,
-        (1 << bits) - 1,
-    }
-    return bits if iv in contiguous else None
+    # Swapped by byte, not by bit: (1 << bits) - 1 is only the same thing on a
+    # whole byte, and every /25 to /31 lost its prefix to it.
+    mask = (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF
+    swapped = int.from_bytes(mask.to_bytes(4, "big"), "little")
+    return bits if iv in (mask, swapped) else None
 
 
 def _with_prefix(addr: str, mask: Any) -> str:
